@@ -1,0 +1,66 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Proje klasorunu bul
+        shell: pwsh
+        run: |
+          $h = Get-ChildItem -Recurse -Filter emu.h -File | Select-Object -First 1
+          if (-not $h) { throw "emu.h bulunamadi - src dosyalari repoda yok" }
+          $p = $h.Directory.Parent.FullName
+          Write-Host "proje: $p"
+          "PROJ=$p" | Out-File $env:GITHUB_ENV -Append
+
+      - name: SDK indir
+        shell: pwsh
+        run: |
+          $t = Join-Path $env:PROJ "third_party"
+          New-Item -ItemType Directory $t -Force | Out-Null
+          git clone --depth 1 https://github.com/rlabrecque/SteamworksSDK.git "$env:RUNNER_TEMP\sdk"
+          Copy-Item "$env:RUNNER_TEMP\sdk\public" -Destination (Join-Path $t "steamworks") -Recurse -Force
+
+      - name: MSVC hazirla
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+
+      - name: Stub uret ve derle
+        shell: pwsh
+        run: |
+          Set-Location $env:PROJ
+          python tools/gen_stubs.py
+          $out = if ("${{ matrix.arch }}" -eq "x86") { "steam_api.dll" } else { "steam_api64.dll" }
+          cl /nologo /LD /O2 /EHsc /I third_party/steamworks src/*.cpp /link /DEF:exports.def /OUT:$out
+          if (-not (Test-Path $out)) { throw "derleme basarisiz" }
+          dumpbin /nologo /exports $out | Out-File "exports-${{ matrix.arch }}.txt"
+          $c = (Select-String -Path "exports-${{ matrix.arch }}.txt" -Pattern 'SteamAPI_').Count
+          Write-Host "export sayisi: $c"
+          if ($c -lt 100) { throw "export eksik ($c)" }
+          $o = Join-Path $env:GITHUB_WORKSPACE "out"
+          New-Item -ItemType Directory $o -Force | Out-Null
+          Copy-Item $out $o -Force
+          Copy-Item "exports-${{ matrix.arch }}.txt" $o -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dll-${{ matrix.arch }}
+          path: |
+            out/steam_api.dll
+            out/steam_api64.dll
+            out/exports-${{ matrix.arch }}.txt
+          if-no-files-found: error
